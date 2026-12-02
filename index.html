@@ -3,6 +3,8 @@
   SILENT DUEL のブラウザ版のページ（Unity の Web ビルドのテンプレート。RokuhatsuBuild.WebTemplate）。
   画面はブラウザの窓いっぱい。全画面は右上のボタン（ポインタがロックされていない間だけ出す）か、ブラウザの F11 など。
   ポインタのロック・一時停止・全画面の決まりは docs/design.md の「ブラウザ版」。
+  読み込む前の分かれ道（LINE のアプリ内ブラウザ・タッチだけの端末）と、起動の失敗の画面は docs/design.md の「開く前の案内と起動の失敗の画面」。
+  古いブラウザでも案内と失敗の画面は出せるよう、このページのスクリプトは ES5 の書き方にする。
 -->
 <html lang="ja">
   <head>
@@ -16,17 +18,34 @@
         font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", "Noto Sans JP", sans-serif; }
       #unity-container { position: fixed; inset: 0; background: #000; }
       #unity-canvas { display: block; width: 100%; height: 100%; background: #000; outline: none; }
-      #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
-        background: #000; text-align: center; }
+      #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; gap: 14px;
+        background: #000; text-align: center; overflow-y: auto; }
+      /* 前後の余白で真ん中に置く（中身が画面より高いときは上から並べてスクロールできる。justify-content: center だと上が切れる） */
+      #loading::before, #loading::after { content: ""; flex: 1 0 12px; }
       #loading h1 { margin: 0; font-size: 56px; font-weight: 300; letter-spacing: 0.08em; color: #d1d1d1; }
       #loading .sub { font-size: 18px; color: #808080; }
-      #progress { width: 320px; height: 2px; background: #222; margin-top: 18px; }
+      #progress { width: 320px; max-width: 70vw; height: 2px; background: #222; margin-top: 18px; }
       #progress-full { width: 0; height: 100%; background: #d1d1d1; }
       #status { font-size: 15px; color: #808080; min-height: 1.4em; }
-      #status.error { color: #e69a8c; white-space: pre-wrap; max-width: 80vw; }
+      #status.error { box-sizing: border-box; width: 640px; max-width: 92vw; text-align: left; line-height: 1.6; }
+      #status .error-title { color: #e69a8c; font-size: 17px; }
+      #status .error-what { color: #d1d1d1; margin-top: 4px; }
+      #status ul { margin: 6px 0 0; padding-left: 1.3em; color: #bdbdbd; }
+      #status .error-env { margin-top: 12px; font-size: 13px; color: #8a8a8a; word-break: break-all; }
+      #notice { display: none; box-sizing: border-box; width: 560px; max-width: 92vw; margin-top: 10px; }
+      #notice p { margin: 0 0 12px; font-size: 17px; line-height: 1.7; color: #d1d1d1; }
+      #notice p.hint { font-size: 14px; color: #9a9a9a; }
+      #notice button { margin-top: 8px; padding: 10px 26px; font: inherit; font-size: 16px; color: #e0e0e0; cursor: pointer;
+        background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.4); }
       #fullscreen { position: absolute; top: 14px; right: 16px; padding: 6px 14px; font: inherit; font-size: 14px; color: #bdbdbd;
         background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.35); cursor: pointer; display: none; }
       #fullscreen:hover { color: #fff; background: rgba(255, 255, 255, 0.14); }
+      /* スマホの幅（タイトルの字が画面からはみ出さないように） */
+      @media (max-width: 600px) {
+        #loading h1 { font-size: 36px; }
+        #loading .sub { font-size: 14px; padding: 0 16px; }
+        #notice p { font-size: 16px; }
+      }
     </style>
   </head>
   <body>
@@ -37,6 +56,11 @@
         <div class="sub">静寂の決闘　―　ヘッドホン推奨・キーボードとマウスで遊ぶ</div>
         <div id="progress"><div id="progress-full"></div></div>
         <div id="status">読み込み中…</div>
+        <div id="notice">
+          <p id="notice-text"></p>
+          <p id="notice-hint" class="hint"></p>
+          <button id="open-anyway" type="button">このまま開く</button>
+        </div>
       </div>
       <button id="fullscreen" type="button" title="全画面にする（Esc で戻る）">全画面</button>
     </div>
@@ -44,15 +68,199 @@
       var container = document.querySelector("#unity-container");
       var canvas = document.querySelector("#unity-canvas");
       var loading = document.querySelector("#loading");
+      var progress = document.querySelector("#progress");
       var progressFull = document.querySelector("#progress-full");
       var statusText = document.querySelector("#status");
+      var notice = document.querySelector("#notice");
       var fullscreenButton = document.querySelector("#fullscreen");
       var loaded = false;
+      var started = false;
+
+      // ---- どこで開かれたか ----
+      var userAgent = navigator.userAgent || "";
+      // LINE のアプリ内ブラウザ（iPhone は「… Safari Line/15.19.0」、Android は「…; wv) … Line/15.19.0/IAB」）
+      var inLine = /\bLine\/\d/i.test(userAgent);
+      // LINE に外のブラウザで開いてもらう印（LINE の公式の決まり。https://developers.line.biz/ja/docs/line-login/using-line-url-scheme/）
+      var askedExternal = /[?&]openExternalBrowser=1(&|$)/.test(location.search);
+      // 押せる物がタッチだけ（スマホ・タブレット）。マウスかトラックパッドが 1 つでもあれば any-pointer: fine に当たるので、
+      // タッチ付きのノートパソコンやマウスをつないだタブレットは外れない。どちらにも当たらない古いブラウザは、今までどおり読み込む
+      var touchOnly = mediaMatches("(any-pointer: coarse)") && !mediaMatches("(any-pointer: fine)");
+
+      function mediaMatches(query) {
+        try {
+          return !!(window.matchMedia && window.matchMedia(query).matches);
+        } catch (e) {
+          return false;
+        }
+      }
+
+      // 今の URL に openExternalBrowser=1 を足す（ほかの問い合わせ（?room= など）と # の後ろはそのまま残す）
+      function externalUrl(href) {
+        var hashAt = href.indexOf("#");
+        var base = hashAt >= 0 ? href.substring(0, hashAt) : href;
+        var hash = hashAt >= 0 ? href.substring(hashAt) : "";
+        var join = base.indexOf("?") < 0 ? "?" : (/[?&]$/.test(base) ? "" : "&");
+        return base + join + "openExternalBrowser=1" + hash;
+      }
+
+      // ---- 読み込む前の案内 ----
+      function showNotice(text, hint) {
+        progress.style.display = "none";
+        statusText.textContent = "";
+        document.querySelector("#notice-text").textContent = text;
+        document.querySelector("#notice-hint").textContent = hint;
+        notice.style.display = "block";
+      }
+
+      function showLineNotice() {
+        if (started) return;
+        if (touchOnly) {
+          showNotice("キーボードとマウスで遊ぶゲームなので、パソコンのブラウザで開いてください。",
+            "LINE の中のブラウザでは起動できないことがあります。スマホで開くときも、LINE のメニューから Safari や Chrome などのブラウザで開いてください。");
+        } else {
+          showNotice("LINE の中のブラウザでは起動できないことがあります。Chrome・Safari・Edge・Firefox などのブラウザで開いてください。",
+            "LINE のメニューから、ほかのブラウザで開けます。");
+        }
+      }
+
+      function showTouchNotice() {
+        showNotice("キーボードとマウスで遊ぶゲームなので、パソコンのブラウザで開いてください。",
+          "スマホやタブレットでは、開けても操作できません。パソコンの Chrome・Safari・Edge・Firefox で、このページの URL を開いてください。");
+      }
+
+      document.querySelector("#open-anyway").onclick = function () {
+        notice.style.display = "none";
+        progress.style.display = "";
+        startLoading();
+      };
+
+      // ---- 起動の失敗の画面 ----
+      function canUse(type) {
+        try {
+          var c = document.createElement("canvas");
+          return !!(c.getContext && c.getContext(type));
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function browserName(ua) {
+        var m;
+        if ((m = ua.match(/\bLine\/([\d.]+)/i))) return "LINE のアプリ内ブラウザ " + m[1];
+        if ((m = ua.match(/\bEdg(?:e|A|iOS)?\/([\d.]+)/))) return "Edge " + m[1];
+        if ((m = ua.match(/\bOPR\/([\d.]+)/))) return "Opera " + m[1];
+        if ((m = ua.match(/\bSamsungBrowser\/([\d.]+)/))) return "Samsung Internet " + m[1];
+        if ((m = ua.match(/\bFxiOS\/([\d.]+)/))) return "Firefox（iOS）" + m[1];
+        if ((m = ua.match(/\bCriOS\/([\d.]+)/))) return "Chrome（iOS）" + m[1];
+        if ((m = ua.match(/\bFirefox\/([\d.]+)/))) return "Firefox " + m[1];
+        if (/; wv\)/.test(ua) && (m = ua.match(/\bChrome\/([\d.]+)/))) return "Android のアプリ内ブラウザ（WebView・Chrome " + m[1] + "）";
+        if ((m = ua.match(/\bHeadlessChrome\/([\d.]+)/))) return "Chrome（headless）" + m[1];
+        if ((m = ua.match(/\bChrome\/([\d.]+)/))) return "Chrome " + m[1];
+        if ((m = ua.match(/\bVersion\/([\d.]+).*Safari\//))) return "Safari " + m[1];
+        if (/AppleWebKit/.test(ua) && /Mobile\//.test(ua)) return "iPhone・iPad のアプリ内ブラウザ";
+        return "不明なブラウザ";
+      }
+
+      function osName(ua) {
+        var m;
+        if ((m = ua.match(/iPhone OS ([\d_]+)/))) return "iOS " + m[1].replace(/_/g, ".");
+        if ((m = ua.match(/iPad.*? OS ([\d_]+)/))) return "iPadOS " + m[1].replace(/_/g, ".");
+        if ((m = ua.match(/Android ([\d.]+)/))) return "Android " + m[1];
+        if ((m = ua.match(/Windows NT ([\d.]+)/))) return "Windows（NT " + m[1] + "）";
+        // iPad の Safari は Mac と名乗る（タッチがあるので見分ける）。Mac の版はブラウザが 10.15.7 に止めて送ることが多い
+        if ((m = ua.match(/Mac OS X ([\d_.]+)/))) return (navigator.maxTouchPoints > 1 ? "iPadOS（Mac と名乗る）" : "macOS（ブラウザの申告 " + m[1].replace(/_/g, ".") + "）");
+        if (/CrOS/.test(ua)) return "ChromeOS";
+        if (/Linux/.test(ua)) return "Linux";
+        return "不明な OS";
+      }
+
+      // 理由の文（Unity のローダーの英語の文）から、日本語の説明と直し方を選ぶ
+      function explainFailure(message, gl2, gl, wasm) {
+        if (/does not support WebGL\./.test(message)) {
+          return { what: "このブラウザでは、3D の描画（WebGL）が使えません。", fixes: [
+            "ブラウザの窓をすべて閉じて、開き直す。",
+            "Chrome・Edge なら、設定の「システム」にあるグラフィック（ハードウェア）アクセラレーションをオンにして、開き直す。",
+            "ほかのブラウザ（新しい版の Chrome・Safari・Firefox・Edge）で開く。"] };
+        }
+        if (/graphics API "WebGL 2"/.test(message)) {
+          return { what: "このブラウザは、3D の描画の新しい版（WebGL 2）に対応していません。", fixes: [
+            "ブラウザと OS を新しい版にする（iPhone・iPad は iOS 15 以降）。",
+            "ほかのブラウザ（新しい版の Chrome・Safari・Firefox・Edge）で開く。"] };
+        }
+        if (/WebAssembly 2023/.test(message)) {
+          return { what: "このブラウザは、ゲームを動かす仕組み（WebAssembly）の新しい機能に対応していません。", fixes: [
+            "ブラウザを新しい版にする（Chrome 91・Firefox 89・Safari 16.4 以降）。",
+            "ほかのブラウザで開く。"] };
+        }
+        if (/does not support WebAssembly/.test(message)) {
+          return { what: "このブラウザでは、ゲームを動かす仕組み（WebAssembly）が使えません。", fixes: [
+            "ブラウザを新しい版にする。",
+            "ほかのブラウザで開く。"] };
+        }
+        // メモリが足りない（Unity の「Out of memory」・メモリを広げられない・確保できない）。「memory access out of bounds」は別の落ち方なので含めない
+        if (/out of memory|enlarge memory|allocation failed|could not allocate/i.test(message)) {
+          return { what: "メモリが足りなくて止まりました。", fixes: [
+            "ほかのタブやアプリを閉じてから、再読み込みする。",
+            "パソコンのブラウザで開く。"] };
+        }
+        if (/ゲームのファイル|Failed to (download|load)|request failed|status:/i.test(message)) {
+          return { what: "ゲームのファイルを読み込めませんでした。", fixes: [
+            "インターネットにつながっているかを確かめて、再読み込みする。",
+            "しばらくたってから開き直す。"] };
+        }
+        if (!gl) return explainFailure("does not support WebGL.", gl2, gl, wasm);
+        if (!wasm) return explainFailure("does not support WebAssembly", gl2, gl, wasm);
+        return { what: "起動の途中で止まりました。", fixes: [
+          "再読み込みする。",
+          "ほかのブラウザ（新しい版の Chrome・Safari・Firefox・Edge）で開く。"] };
+      }
+
+      function addLine(parent, tag, className, text) {
+        var element = document.createElement(tag);
+        if (className) element.className = className;
+        element.textContent = text;
+        parent.appendChild(element);
+        return element;
+      }
 
       function showError(message) {
+        message = String(message || "");
         loading.style.display = "flex";
+        progress.style.display = "none";
+        notice.style.display = "none";
+        var gl2 = canUse("webgl2");
+        var gl = gl2 || canUse("webgl") || canUse("experimental-webgl");
+        var wasm = typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function";
+        var failed = message.match(/\(failed ([^)]+)\)/);
+        var explained = explainFailure(message, gl2, gl, wasm);
+        var fixes = explained.fixes.slice();
+        if (inLine) fixes.unshift("LINE の中のブラウザではなく、Safari や Chrome などのブラウザで開く（LINE のメニューから開ける）。");
+        if (touchOnly) fixes.push("パソコンのブラウザで開く（キーボードとマウスで遊ぶゲームです）。");
+
         statusText.className = "error";
-        statusText.textContent = "起動できませんでした。\n" + message;
+        statusText.textContent = "";
+        addLine(statusText, "div", "error-title", "起動できませんでした。");
+        addLine(statusText, "div", "error-what", explained.what);
+        var list = addLine(statusText, "ul", "", "");
+        for (var i = 0; i < fixes.length; i++) addLine(list, "li", "", fixes[i]);
+        var env = addLine(statusText, "div", "error-env", "");
+        var envLine = addLine(env, "div", "", "ブラウザ: " + browserName(userAgent) + "　／　OS: " + osName(userAgent));
+        addLine(env, "div", "", "WebGL 2: " + (gl2 ? "使える" : "使えない") + "　／　WebGL: " + (gl ? "使える" : "使えない") +
+          "　／　WebAssembly: " + (wasm ? "使える" : "使えない") + (failed ? "（足りない新しい機能: " + failed[1] + "）" : ""));
+        addLine(env, "div", "", "理由（原文）: " + message);
+        addLine(env, "div", "", "User-Agent: " + userAgent);
+        // Chrome・Edge は、本当の OS の版とブラウザの名前を別に教えてくれる（User-Agent の版は止めてあることが多い）
+        if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+          navigator.userAgentData.getHighEntropyValues(["platformVersion", "fullVersionList"]).then(function (data) {
+            var names = (data.fullVersionList || []).filter(function (b) { return !/Not.?A.?Brand|^Chromium$/i.test(b.brand); });
+            var brand = names.length ? names[0].brand + " " + names[0].version : browserName(userAgent);
+            var platform = data.platform || "";
+            var version = data.platformVersion || "";
+            if (platform === "Windows") platform = parseInt(version, 10) >= 13 ? "Windows 11" : "Windows 10 以前";
+            else if (version) platform += " " + version;
+            envLine.textContent = "ブラウザ: " + (inLine ? browserName(userAgent) + "（" + brand + "）" : brand) + "　／　OS: " + (platform || osName(userAgent));
+          }, function () {});
+        }
       }
 
       // 右クリックはエコーロケーションなので、ブラウザのメニューを出さない
@@ -78,30 +286,58 @@
         companyName: "fujiharu07",
         productName: "SILENT DUEL",
         productVersion: "0.1.0",
+        // Build/ のファイル（data・framework・wasm）を、どれも Unity のキャッシュに入れて、開くたびにサーバーへ新しいかを確かめる。
+        // Unity の既定では data だけがそうで、framework と wasm はブラウザの HTTP キャッシュ（GitHub Pages は max-age=600）から確かめずに使われる。
+        // すると置き直した後の 10 分ほど、古い framework・wasm と新しい data が混ざって起動できない（RangeError: Maximum call stack size exceeded。
+        // 2026-12-02 に再現）。Unity のキャッシュが使えないブラウザでは、3 つとも HTTP キャッシュを通るので、やはり同じ版にそろう
+        cacheControl: function (url) {
+          return /(^|\/)Build\//.test(url) ? "must-revalidate" : "no-store";
+        },
         showBanner: function (message, type) {
           if (type === "error") showError(message);
           else console.warn(message);
         },
       };
 
-      var script = document.createElement("script");
-      script.src = buildUrl + "/web.loader.js";
-      script.onerror = function () { showError("ゲームのファイルを読み込めませんでした。"); };
-      script.onload = function () {
-        createUnityInstance(canvas, config, function (progress) {
-          progressFull.style.width = (100 * progress) + "%";
-          statusText.textContent = "読み込み中… " + Math.round(100 * progress) + "%";
-        }).then(function (unityInstance) {
-          loaded = true;
-          loading.style.display = "none";
-          canvas.focus();
-          fullscreenButton.onclick = function () { unityInstance.SetFullscreen(1); };
-          updateFullscreenButton();
-        }).catch(function (message) {
-          showError(String(message));
-        });
-      };
-      document.body.appendChild(script);
+      function startLoading() {
+        if (started) return;
+        started = true;
+        statusText.textContent = "読み込み中…";
+        var script = document.createElement("script");
+        script.src = buildUrl + "/web.loader.js";
+        script.onerror = function () { showError("ゲームのファイルを読み込めませんでした。"); };
+        script.onload = function () {
+          createUnityInstance(canvas, config, function (value) {
+            progressFull.style.width = (100 * value) + "%";
+            statusText.textContent = "読み込み中… " + Math.round(100 * value) + "%";
+          }).then(function (unityInstance) {
+            loaded = true;
+            loading.style.display = "none";
+            canvas.focus();
+            fullscreenButton.onclick = function () { unityInstance.SetFullscreen(1); };
+            updateFullscreenButton();
+          }).catch(function (message) {
+            showError(String(message));
+          });
+        };
+        document.body.appendChild(script);
+      }
+
+      // ---- 読み込む前の分かれ道 ----
+      if (inLine && !askedExternal) {
+        // LINE のアプリ内ブラウザなら、外のブラウザで開き直してもらう。LINE が外へ渡して、この画面が残ったときは案内を出す。
+        // 印を付けた URL がまた LINE の中で開いたとき（LINE が外へ渡さなかった）は、下の案内を出し、もう開き直さない
+        progress.style.display = "none";
+        statusText.textContent = "ブラウザで開き直しています…";
+        setTimeout(showLineNotice, 3000);
+        location.replace(externalUrl(location.href));
+      } else if (inLine) {
+        showLineNotice();
+      } else if (touchOnly) {
+        showTouchNotice();
+      } else {
+        startLoading();
+      }
     </script>
   </body>
 </html>
